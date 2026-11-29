@@ -14,9 +14,40 @@ def split_parts(t):
     return json.loads(m.group(1)), json.loads(m.group(2))
 
 
+def _find_pmm(obj, depth=0):
+    """First dict holding both 'dataDictionary' and 'vizData' anywhere in obj."""
+    if depth > 12:
+        return None
+    if isinstance(obj, dict):
+        if "dataDictionary" in obj and "vizData" in obj:
+            return obj
+        for v in obj.values():
+            r = _find_pmm(v, depth + 1)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_pmm(v, depth + 1)
+            if r is not None:
+                return r
+    return None
+
+
+def _shape(obj, depth=0, maxd=4):
+    if depth >= maxd or not isinstance(obj, dict):
+        return type(obj).__name__
+    return {k: _shape(v, depth + 1, maxd) for k, v in list(obj.items())[:25]}
+
+
 def decode(t):
     info, data = split_parts(t)
-    pmm = data["secondaryInfo"]["presModelMap"]
+    # USDA/Tableau moved the data inside the bootstrap in Nov 2026
+    # (secondaryInfo.presModelMap went missing), so search for it.
+    pmm = _find_pmm(data) or _find_pmm(info)
+    if pmm is None:
+        print("[decode] no data dictionary found. Layout of part 1:", json.dumps(_shape(info))[:3000])
+        print("[decode] layout of part 2:", json.dumps(_shape(data))[:3000])
+        raise KeyError("data dictionary not found in Tableau bootstrap")
     segs = pmm["dataDictionary"]["presModelHolder"]["genDataDictionaryPresModel"]["dataSegments"]
     full = {}
     for k in sorted(segs, key=lambda x: int(x)):
