@@ -76,29 +76,38 @@ def dashboard_url():
 
 
 async def fetch_bootstrap(view_url):
+    """Return Tableau response bodies that may hold the data: the bootstrap
+    first, then any later command responses (USDA's dashboard started deferring
+    its data in late Nov 2026). ':render=true' asks for client-side rendering,
+    so the data is sent to the browser instead of drawn on the server."""
     from playwright.async_api import async_playwright
-    url = view_url + "?:embed=y&:isGuestRedirectFromVizportal=y&:showVizHome=no"
-    got = {}
+    url = view_url + "?:embed=y&:isGuestRedirectFromVizportal=y&:showVizHome=no&:render=true"
+    got = []
+    errs = []
     async with async_playwright() as p:
         b = await p.chromium.launch()
         pg = await b.new_page(viewport={"width": 1600, "height": 1200})
 
         async def on_resp(r):
-            if "bootstrapSession" in r.url and "text" not in got:
+            if "bootstrapSession" in r.url or "/commands/" in r.url:
                 try:
-                    got["text"] = await r.text()
+                    got.append((r.url, await r.text()))
                 except Exception as e:
-                    got["err"] = str(e)
+                    errs.append(str(e))
         pg.on("response", on_resp)
         await pg.goto(url, wait_until="load", timeout=120000)
         for _ in range(60):              # Tableau never goes network-idle
-            if "text" in got:
+            if any("presModelMap" in t and "dataDictionary" in t for _, t in got):
+                await pg.wait_for_timeout(3000)
                 break
             await pg.wait_for_timeout(1000)
         await b.close()
-    if "text" not in got:
-        raise RuntimeError("no Tableau bootstrap captured (%s)" % got.get("err", "timeout"))
-    return got["text"]
+    log("captured %d Tableau responses: %s" % (len(got), ", ".join(
+        "%s(%dk%s)" % (u.split("/")[-1].split("?")[0], len(t) // 1000, ",data" if "dataDictionary" in t else "")
+        for u, t in got)))
+    if not got:
+        raise RuntimeError("no Tableau bootstrap captured (%s)" % (errs[:1] or "timeout"))
+    return got
 
 
 # --- geometry -----------------------------------------------------------------
@@ -397,7 +406,18 @@ def main():
     else:
         view = dashboard_url()
         log("dashboard: " + view)
-        text = asyncio.run(fetch_bootstrap(view))
+        texts = asyncio.run(fetch_bootstrap(view))
+        text = None
+        for u, t in texts:
+            try:
+                tables = tableau_decode.decode(t)
+                if SHEET in tables:
+                    text = t
+                    break
+            except Exception as e:
+                log("  %s: %s" % (u.split("/")[-1].split("?")[0], e))
+        if text is None:
+            raise RuntimeError("no Tableau response held the %r worksheet" % SHEET)
     cases = build(tableau_decode.decode(text))
     kinds = {}
     for c in cases:
