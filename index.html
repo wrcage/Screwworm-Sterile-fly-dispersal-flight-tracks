@@ -947,7 +947,7 @@ legend.insertAdjacentHTML('beforeend','<div class="achdr">Confirmed cases (USDA)
   const row=document.createElement('div'); row.className='row';
   row.innerHTML='<input type="checkbox" id="caseToggle" checked>'+
     '<span class="case-sw" style="background:#dc2626;border:1px solid #7f1d1d;margin-left:7px;margin-right:12px;"></span>'+
-    '<span class="lbl">Cases by county</span>';
+    '<span class="lbl">Cases by county <span style="color:#6b7280;font-size:0.9em;font-style:italic;">(location not exact)</span></span>';
   legend.appendChild(row);
   legend.insertAdjacentHTML('beforeend',
     '<div class="case-key">'+
