@@ -8,7 +8,7 @@ name: Update cases (USDA)
 
 on:
   schedule:
-    - cron: "20 1 * * *"
+    - cron: "20 1,7,13,19 * * *"   # every 6 h; GitHub often starts scheduled runs hours late
   workflow_dispatch:
     inputs:
       dry_run:
