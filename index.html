@@ -225,6 +225,15 @@ const MODE_UPPER_LIMIT_FT = 9500;   // ignore cruise altitudes when finding the 
 const DROP_BAND_HALF_FT   = 1000;   // drop band = modal altitude ± this
 const MIN_DROP_POINTS     = 30;     // min contiguous in-band points to count as drop
 const MERGE_GAP_POINTS    = 100;    // adjacent drop runs separated by < this many out-of-band points get merged
+// Default since Dec 3, 2026 for flights on/after WORKING_RULE_FROM_DAY: the whole
+// working part of the flight is drop -- from the top of the climb out to the
+// start of the final descent -- whatever altitude the lanes are flown at.
+// (Lanes moved up to 10,500-11,500 ft in Dec 2026; the modal-band rule above
+// faded them, and nearly every hand fix since Nov was exactly this rule.)
+// Earlier flights keep the modal-band rule so the history William reviewed stays as is.
+const WORKING_RULE_FROM_DAY = 164;  // Nov 10, 2026
+const WORKING_ALT_FRAC      = 0.75; // "working altitude" = at least this share of the flight's median airborne altitude
+const WORKING_MIN_FT        = 3000;
 const TRANSIT_OPACITY = 0.35;
 // Non-US aircraft (registration not starting with "N", e.g. Guatemala's
 // TG-JAC/TG-JAK) draw dashed so viewers can tell them from the US fleet.
@@ -234,7 +243,7 @@ const TRANSIT_WEIGHT  = 2;
 const DROP_OPACITY    = 0.95;
 const DROP_WEIGHT     = 3;
 
-function classifyPhases(coords, override, useGrid){
+function classifyPhases(coords, override, useGrid, day){
   // Returns an array of 'drop' | 'transit' strings, one per coord point.
   // Algorithm (modal-band + merge) with optional per-flight override:
   //   override.band:  [min, max] — custom altitude band (skips auto-detection)
@@ -254,6 +263,19 @@ function classifyPhases(coords, override, useGrid){
   const rangeStart = (override.start != null) ? override.start : 0;
   const rangeEnd   = (override.end   != null) ? (override.end + 1) : n;
   let dropMin, dropMax;
+  if(!hasOverride && day != null && day >= WORKING_RULE_FROM_DAY){
+    // Whole working portion: top of climb .. start of final descent.
+    const air = [];
+    for(let i = 0; i < n; i++){ const a = coords[i][2]; if(a != null && a >= WORKING_MIN_FT) air.push(a); }
+    if(!air.length) return new Array(n).fill('transit');
+    air.sort((x, y) => x - y);
+    const thr = Math.max(WORKING_MIN_FT, WORKING_ALT_FRAC * air[Math.floor(air.length / 2)]);
+    let s0 = -1, e0 = -1;
+    for(let i = 0; i < n; i++){ const a = coords[i][2]; if(a != null && a >= thr){ if(s0 < 0) s0 = i; e0 = i; } }
+    const ph = new Array(n).fill('transit');
+    if(s0 >= 0) for(let i = s0; i <= e0; i++) ph[i] = 'drop';
+    return ph;
+  }
   if(override.band){
     [dropMin, dropMax] = override.band;
   } else {
@@ -623,7 +645,7 @@ function rebuildHeat(){
   flights.forEach(f=>{
     const inWindow = f.day <= currentDay && f.day >= winStart;
     if(!inWindow) return;
-    const phases = classifyPhases(f.coords, f.dropOverride, GRID_FIX.has(f.fr24_id));
+    const phases = classifyPhases(f.coords, f.dropOverride, GRID_FIX.has(f.fr24_id), f.day);
     // Walk the coords and emit one polyline per contiguous drop run.
     let seg = null;
     const gapSet = new Set(f.gaps || []);
@@ -965,7 +987,7 @@ const lineW = w => Math.max(0.6, w * lineScale());
 flights.forEach((f,i)=>{
   const ll = f.coords.map(c => [c[0], c[1]]);
   const g  = L.layerGroup();
-  const phases = classifyPhases(f.coords, f.dropOverride, GRID_FIX.has(f.fr24_id));
+  const phases = classifyPhases(f.coords, f.dropOverride, GRID_FIX.has(f.fr24_id), f.day);
   const segs   = buildPhaseSegments(f.coords, phases, f.gaps);
   const add = (coords, opt, base) => {
     const pl = L.polyline(coords, Object.assign({interactive:false, weight:lineW(base)}, opt)).addTo(g);
