@@ -325,6 +325,27 @@ function classifyPhases(coords, override, useGrid, day){
   return (useGrid && !hasOverride) ? refinePhases(coords, phases) : phases;
 }
 
+
+// --- Hermosillo legs (Dec 4, 2026, William's rule) ---------------------------
+// Flights that take off in Mexico west of El Paso (Hermosillo) are faded while
+// in Mexico -- out to the border and any return leg back to Hermosillo. Applies to every flight,
+// including ones with a manual dropOverride. Border approximated by its AZ/NM
+// straight-line segments.
+function usBorderLatAt(lon){           // US-Mexico border latitude, AZ/NM stretch
+  if(lon < -114.81) return 32.72;
+  if(lon < -111.07) return 32.49 + (lon + 114.81) * (31.33 - 32.49) / (-111.07 + 114.81);
+  if(lon < -108.21) return 31.33;
+  return 31.78;                        // NM bootheel to El Paso
+}
+function inMexicoWest(c){ return c[1] < -106.53 && c[0] < usBorderLatAt(c[1]); }
+function fadeUntilUS(coords, phases){
+  if(!coords.length || !inMexicoWest(coords[0])) return phases;
+  for(let i = 0; i < coords.length; i++){   // every Mexico part: outbound and return legs
+    if(inMexicoWest(coords[i])) phases[i] = 'transit';
+  }
+  return phases;
+}
+
 // --- Grid (lane) detector (added 2026-11-13) --------------------------------
 // Some missions (mostly West TX / NM since Oct 2026) fly their lanes at
 // ~10,000 ft, above the altitude classifier's window, so they rendered dimmed.
@@ -645,7 +666,7 @@ function rebuildHeat(){
   flights.forEach(f=>{
     const inWindow = f.day <= currentDay && f.day >= winStart;
     if(!inWindow) return;
-    const phases = classifyPhases(f.coords, f.dropOverride, GRID_FIX.has(f.fr24_id), f.day);
+    const phases = fadeUntilUS(f.coords, classifyPhases(f.coords, f.dropOverride, GRID_FIX.has(f.fr24_id), f.day));
     // Walk the coords and emit one polyline per contiguous drop run.
     let seg = null;
     const gapSet = new Set(f.gaps || []);
@@ -987,7 +1008,7 @@ const lineW = w => Math.max(0.6, w * lineScale());
 flights.forEach((f,i)=>{
   const ll = f.coords.map(c => [c[0], c[1]]);
   const g  = L.layerGroup();
-  const phases = classifyPhases(f.coords, f.dropOverride, GRID_FIX.has(f.fr24_id), f.day);
+  const phases = fadeUntilUS(f.coords, classifyPhases(f.coords, f.dropOverride, GRID_FIX.has(f.fr24_id), f.day));
   const segs   = buildPhaseSegments(f.coords, phases, f.gaps);
   const add = (coords, opt, base) => {
     const pl = L.polyline(coords, Object.assign({interactive:false, weight:lineW(base)}, opt)).addTo(g);
