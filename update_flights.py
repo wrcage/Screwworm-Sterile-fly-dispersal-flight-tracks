@@ -226,6 +226,17 @@ FERRY_HOURS_MAX = 3.5    # under this = ferry, no track fetch
 # A flight that ends >150 mi from where it started with ratio < 1.3 is a ferry.
 FERRY_MIN_STRAIGHT_MI = 150
 FERRY_MAX_RATIO       = 1.3
+# Third condition (added 2026-12-28): a ferry covers that straight line FAST.
+# From late Dec the Edinburg planes drop all the way to Pecos and land there,
+# which looks nearly straight (ratio 1.21-1.30) but averages only 109-119 mph
+# end to end. Every real ferry rejected so far averaged 156-237 mph. So a long,
+# straight flight is only a ferry if it also averaged over 140 mph.
+FERRY_MIN_MPH         = 140
+# FR24 often never closes out the morning Edinburg drop flights (they land
+# below its coverage), leaving datetime_landed null for good. Once a flight
+# took off this many hours ago we stop waiting, fetch the track, and use its
+# last point as the landing time.
+NO_LANDING_WAIT_H     = 8
 # Default lookback: today plus the previous 2 UTC days. GitHub's scheduler
 # routinely fires hours late, so "yesterday only" skipped whole days when one
 # run fired late and the next early. Re-checking 3 days is cheap (summary only;
@@ -503,11 +514,23 @@ def straightness(coords):
     return path, straight, (path / straight if straight > 0 else float("inf"))
 
 
-def is_long_ferry(coords):
+def is_long_ferry(coords, dur_h=None):
     if len(coords) < 2:
         return False
     _, straight, ratio = straightness(coords)
-    return straight > FERRY_MIN_STRAIGHT_MI and ratio < FERRY_MAX_RATIO
+    if not (straight > FERRY_MIN_STRAIGHT_MI and ratio < FERRY_MAX_RATIO):
+        return False
+    if dur_h and dur_h > 0 and straight / dur_h < FERRY_MIN_MPH:
+        return False   # long and straight but slow: dropping en route
+    return True
+
+
+def track_point_time(p):
+    """UTC datetime of an FR24 track point (ISO string or epoch seconds)."""
+    ts = p.get("timestamp")
+    if isinstance(ts, (int, float)):
+        return dt.datetime.fromtimestamp(ts, dt.timezone.utc)
+    return parse_iso(ts)
 
 
 def build_flight_record(summary_entry, track_points, tail):
@@ -733,22 +756,44 @@ def main(argv=None):
                     log("    skip: fr24_id " + fid + " already in history (" + tail + ")")
                     continue
 
+                track = None
                 try:
                     t0 = parse_iso(takeoff)
-                    t1 = parse_iso(landing)
-                    dur_h = (t1 - t0).total_seconds() / 3600.0
                 except (TypeError, ValueError, AttributeError):
-                    # Most common cause: datetime_landed is null because the flight
-                    # wasn't finalized when we queried (still airborne, or FR24
-                    # hasn't closed it out). We can't compute duration, so we can't
-                    # tell drop from ferry — skip safely. A later run (or the next
-                    # day's run) will pick it up once FR24 finalizes it.
-                    log("    skip: missing/invalid timestamps for fr24_id " + str(fid)
-                        + " (takeoff=" + repr(takeoff) + " landing=" + repr(landing) + ")")
+                    log("    skip: missing/invalid takeoff for fr24_id " + str(fid))
                     continue
+                try:
+                    t1 = parse_iso(landing)
+                except (TypeError, ValueError, AttributeError):
+                    t1 = None
+                if t1 is None:
+                    age_h = (dt.datetime.now(dt.timezone.utc) - t0).total_seconds() / 3600.0
+                    if age_h < NO_LANDING_WAIT_H:
+                        log("    skip: no landing yet for " + tail + " fr24_id " + str(fid)
+                            + " (took off %.1fh ago; may still be airborne)" % age_h)
+                        continue
+                    # FR24 will never close this one out: use the track's end.
+                    log("    no landing time: " + tail + " fr24_id=" + str(fid)
+                        + " — fetching track to find its end")
+                    track = fetch_track(fid)
+                    try:
+                        t1 = max(track_point_time(p) for p in track)
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        t1 = None
+                    if t1 is None:
+                        log("      warning: no usable track timestamps; skipping")
+                        if fid:
+                            rejected.append(fid)
+                            existing_fr24_ids.add(fid)
+                        continue
+                dur_h = (t1 - t0).total_seconds() / 3600.0
 
                 if dur_h < FERRY_HOURS_MAX:
                     ferry_count += 1
+                    if track is not None and fid:
+                        # Track already paid for; remember it so it isn't re-fetched.
+                        rejected.append(fid)
+                        existing_fr24_ids.add(fid)
                     log("    ferry: " + tail + " fr24_id=" + str(fid)
                         + " " + orig + "->" + dest
                         + " dur=" + ("%.2f" % dur_h) + "h  (skipped, no track fetch)")
@@ -757,7 +802,8 @@ def main(argv=None):
                 log("    drop:  " + tail + " fr24_id=" + str(fid)
                     + " " + orig + "->" + dest
                     + " dur=" + ("%.2f" % dur_h) + "h  (fetching track...)")
-                track = fetch_track(fid)
+                if track is None:
+                    track = fetch_track(fid)
                 if not track:
                     log("      warning: empty track returned; skipping")
                     continue
@@ -765,7 +811,7 @@ def main(argv=None):
                 if record is None:
                     log("      warning: could not build record; skipping")
                     continue
-                if is_long_ferry(record["coords"]):
+                if is_long_ferry(record["coords"], dur_h):
                     _, st, ra = straightness(record["coords"])
                     ferry_count += 1
                     log("      ferry (straight %.0f mi, path/straight %.2f): %s — rejected"
